@@ -1,0 +1,520 @@
+# Marble Solitaire — Android App Implementation Plan
+> Optimized for Claude Code CLI · Kotlin + Jetpack Compose · MVVM
+
+---
+
+## 1. Prerequisites
+
+| Tool | Version | Notes |
+|------|---------|-------|
+| Android Studio | Hedgehog+ | Or use CLI with Gradle |
+| JDK | 17+ | Required for modern AGP |
+| Kotlin | 1.9+ | Bundled with Android Studio |
+| Claude Code | Latest | `npm install -g @anthropic-ai/claude-code` |
+
+### Install Claude Code
+```bash
+# Recommended: native binary (most stable)
+curl -fsSL https://claude.ai/install.sh | sh
+
+# Or via npm (Node 18+ required)
+npm install -g @anthropic-ai/claude-code
+
+# Verify
+claude --version
+```
+
+---
+
+## 2. Project Structure
+
+```
+MarbleSolitaire/
+├── app/
+│   └── src/main/
+│       ├── java/com/yourname/marblesolitaire/
+│       │   ├── data/
+│       │   │   ├── model/
+│       │   │   │   ├── Board.kt           # Board state
+│       │   │   │   ├── Cell.kt            # Cell model (EMPTY, MARBLE, INVALID)
+│       │   │   │   └── Move.kt            # Move data class
+│       │   │   └── repository/
+│       │   │       └── GameRepository.kt  # Game state persistence
+│       │   ├── domain/
+│       │   │   ├── GameEngine.kt          # Core game logic
+│       │   │   ├── HintEngine.kt          # BFS hint solver
+│       │   │   └── MoveValidator.kt       # Move validation
+│       │   ├── ui/
+│       │   │   ├── screen/
+│       │   │   │   ├── GameScreen.kt      # Main game composable
+│       │   │   │   └── ResultScreen.kt    # Win/lose screen
+│       │   │   ├── components/
+│       │   │   │   ├── BoardGrid.kt       # Board composable
+│       │   │   │   ├── MarbleCell.kt      # Single cell composable
+│       │   │   │   ├── GameControls.kt    # Undo/hint/reset buttons
+│       │   │   │   └── StatsBar.kt        # Timer + move counter
+│       │   │   └── theme/
+│       │   │       ├── Color.kt
+│       │   │       ├── Theme.kt
+│       │   │       └── Type.kt
+│       │   ├── viewmodel/
+│       │   │   └── GameViewModel.kt       # Game state + UI logic
+│       │   └── MainActivity.kt
+│       └── res/
+│           ├── drawable/                  # Marble SVGs or PNGs
+│           └── values/
+│               ├── colors.xml
+│               └── strings.xml
+├── CLAUDE.md                              # Claude Code project instructions
+└── build.gradle.kts
+```
+
+---
+
+## 3. CLAUDE.md (Put this in project root)
+
+```markdown
+# Marble Solitaire Android App
+
+## Project Overview
+Single-player marble solitaire game for Android using Kotlin + Jetpack Compose.
+
+## Tech Stack
+- Language: Kotlin 1.9
+- UI: Jetpack Compose (Material 3)
+- Architecture: MVVM + StateFlow
+- Min SDK: 26 (Android 8.0)
+- Target SDK: 34
+
+## Coding Standards
+- Use `data class` for models
+- All UI state via `StateFlow` in ViewModel
+- No XML layouts — Compose only
+- Use `remember` and `derivedStateOf` for local UI state
+- Animations via `animateFloatAsState` / `AnimatedVisibility`
+
+## Board Representation
+- 7x7 grid (Boolean array), cross-shaped layout
+- Invalid cells: corners (2x2 blocks at each corner)
+- Start: all filled except center (3,3)
+- Cell states: MARBLE, EMPTY, INVALID
+
+## Key Rules
+- A move is valid if: source has marble, middle has marble, destination is empty
+- Jump is horizontal or vertical only (no diagonal)
+- On jump: source→empty, middle→empty, destination→marble
+- Game ends when no valid moves remain
+
+## Features
+- Undo stack (unlimited)
+- BFS hint engine (looks 3 moves ahead)
+- Move counter + elapsed timer
+- Marble slide + pop animations
+- Win detection: 1 marble remaining
+```
+
+---
+
+## 4. Core Data Models
+
+### Board.kt
+```kotlin
+enum class CellState { MARBLE, EMPTY, INVALID }
+
+data class Cell(val row: Int, val col: Int, val state: CellState)
+
+data class Move(
+    val fromRow: Int, val fromCol: Int,
+    val overRow: Int, val overCol: Int,
+    val toRow: Int,   val toCol: Int
+)
+
+data class Board(val cells: Array<Array<CellState>>) {
+    companion object {
+        val INVALID_POSITIONS = setOf(
+            // Top-left, top-right, bottom-left, bottom-right 2x2 blocks
+            0 to 0, 0 to 1, 1 to 0, 1 to 1,
+            0 to 5, 0 to 6, 1 to 5, 1 to 6,
+            5 to 0, 5 to 1, 6 to 0, 6 to 1,
+            5 to 5, 5 to 6, 6 to 5, 6 to 6
+        )
+
+        fun initial(): Board {
+            val cells = Array(7) { r ->
+                Array(7) { c ->
+                    when {
+                        (r to c) in INVALID_POSITIONS -> CellState.INVALID
+                        r == 3 && c == 3 -> CellState.EMPTY  // center hole
+                        else -> CellState.MARBLE
+                    }
+                }
+            }
+            return Board(cells)
+        }
+    }
+
+    fun marbleCount() = cells.sumOf { row ->
+        row.count { it == CellState.MARBLE }
+    }
+}
+```
+
+---
+
+## 5. Game Engine
+
+### GameEngine.kt
+```kotlin
+class GameEngine {
+    fun getValidMoves(board: Board): List<Move> {
+        val moves = mutableListOf<Move>()
+        val directions = listOf(-2 to 0, 2 to 0, 0 to -2, 0 to 2)
+
+        for (r in 0..6) for (c in 0..6) {
+            if (board.cells[r][c] != CellState.MARBLE) continue
+            for ((dr, dc) in directions) {
+                val mr = r + dr / 2; val mc = c + dc / 2
+                val tr = r + dr;     val tc = c + dc
+                if (tr !in 0..6 || tc !in 0..6) continue
+                if (board.cells[mr][mc] == CellState.MARBLE &&
+                    board.cells[tr][tc] == CellState.EMPTY) {
+                    moves.add(Move(r, c, mr, mc, tr, tc))
+                }
+            }
+        }
+        return moves
+    }
+
+    fun applyMove(board: Board, move: Move): Board {
+        val newCells = board.cells.map { it.clone() }.toTypedArray()
+        newCells[move.fromRow][move.fromCol] = CellState.EMPTY
+        newCells[move.overRow][move.overCol] = CellState.EMPTY
+        newCells[move.toRow][move.toCol]     = CellState.MARBLE
+        return Board(newCells)
+    }
+
+    fun isWon(board: Board) = board.marbleCount() == 1
+    fun isLost(board: Board) = getValidMoves(board).isEmpty()
+}
+```
+
+---
+
+## 6. Hint Engine (BFS)
+
+### HintEngine.kt
+```kotlin
+class HintEngine(private val engine: GameEngine) {
+
+    // Returns first move of a sequence that leads to fewer marbles
+    fun getHint(board: Board): Move? {
+        val validMoves = engine.getValidMoves(board)
+        if (validMoves.isEmpty()) return null
+
+        // BFS up to depth 3 — find move leading to best outcome
+        data class State(val board: Board, val firstMove: Move, val depth: Int)
+
+        val queue = ArrayDeque<State>()
+        validMoves.forEach { move ->
+            queue.add(State(engine.applyMove(board, move), move, 1))
+        }
+
+        var bestMove: Move? = validMoves.first()
+        var bestMarbles = board.marbleCount()
+
+        while (queue.isNotEmpty()) {
+            val (currentBoard, firstMove, depth) = queue.removeFirst()
+            val marbles = currentBoard.marbleCount()
+
+            if (marbles < bestMarbles) {
+                bestMarbles = marbles
+                bestMove = firstMove
+            }
+
+            if (depth < 3) {
+                engine.getValidMoves(currentBoard).forEach { next ->
+                    queue.add(State(engine.applyMove(currentBoard, next), firstMove, depth + 1))
+                }
+            }
+        }
+        return bestMove
+    }
+}
+```
+
+---
+
+## 7. ViewModel
+
+### GameViewModel.kt
+```kotlin
+data class GameUiState(
+    val board: Board = Board.initial(),
+    val selectedCell: Pair<Int,Int>? = null,
+    val validDestinations: Set<Pair<Int,Int>> = emptySet(),
+    val hintMove: Move? = null,
+    val moveCount: Int = 0,
+    val elapsedSeconds: Long = 0L,
+    val isWon: Boolean = false,
+    val isLost: Boolean = false,
+    val canUndo: Boolean = false
+)
+
+class GameViewModel : ViewModel() {
+    private val engine = GameEngine()
+    private val hintEngine = HintEngine(engine)
+
+    private val _uiState = MutableStateFlow(GameUiState())
+    val uiState: StateFlow<GameUiState> = _uiState.asStateFlow()
+
+    private val undoStack = ArrayDeque<Board>()
+    private var timerJob: Job? = null
+
+    init { startTimer() }
+
+    fun onCellTap(row: Int, col: Int) {
+        val state = _uiState.value
+        val board = state.board
+
+        // Deselect if tapping same cell
+        if (state.selectedCell == row to col) {
+            _uiState.update { it.copy(selectedCell = null, validDestinations = emptySet()) }
+            return
+        }
+
+        // Execute move if valid destination selected
+        if (state.selectedCell != null && row to col in state.validDestinations) {
+            val (fromRow, fromCol) = state.selectedCell
+            val move = engine.getValidMoves(board)
+                .first { it.fromRow == fromRow && it.fromCol == fromCol
+                       && it.toRow == row && it.toCol == col }
+            undoStack.addLast(board)
+            val newBoard = engine.applyMove(board, move)
+            _uiState.update { it.copy(
+                board = newBoard,
+                selectedCell = null,
+                validDestinations = emptySet(),
+                hintMove = null,
+                moveCount = it.moveCount + 1,
+                isWon = engine.isWon(newBoard),
+                isLost = engine.isLost(newBoard),
+                canUndo = true
+            )}
+            return
+        }
+
+        // Select marble and compute destinations
+        if (board.cells[row][col] == CellState.MARBLE) {
+            val destinations = engine.getValidMoves(board)
+                .filter { it.fromRow == row && it.fromCol == col }
+                .map { it.toRow to it.toCol }
+                .toSet()
+            _uiState.update { it.copy(
+                selectedCell = row to col,
+                validDestinations = destinations
+            )}
+        }
+    }
+
+    fun undo() {
+        if (undoStack.isEmpty()) return
+        val previous = undoStack.removeLast()
+        _uiState.update { it.copy(
+            board = previous,
+            selectedCell = null,
+            validDestinations = emptySet(),
+            hintMove = null,
+            moveCount = it.moveCount - 1,
+            isWon = false,
+            isLost = false,
+            canUndo = undoStack.isNotEmpty()
+        )}
+    }
+
+    fun showHint() {
+        val hint = hintEngine.getHint(_uiState.value.board)
+        _uiState.update { it.copy(hintMove = hint) }
+    }
+
+    fun resetGame() {
+        undoStack.clear()
+        timerJob?.cancel()
+        _uiState.value = GameUiState()
+        startTimer()
+    }
+
+    private fun startTimer() {
+        timerJob = viewModelScope.launch {
+            while (true) {
+                delay(1000)
+                if (!_uiState.value.isWon && !_uiState.value.isLost) {
+                    _uiState.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1) }
+                }
+            }
+        }
+    }
+}
+```
+
+---
+
+## 8. UI Components
+
+### MarbleCell.kt
+```kotlin
+@Composable
+fun MarbleCell(
+    state: CellState,
+    isSelected: Boolean,
+    isValidDestination: Boolean,
+    isHintFrom: Boolean,
+    isHintTo: Boolean,
+    onClick: () -> Unit
+) {
+    val scale by animateFloatAsState(
+        targetValue = if (isSelected) 1.15f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+    )
+
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .scale(scale)
+            .clickable(enabled = state != CellState.INVALID, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        when (state) {
+            CellState.INVALID -> {} // empty space
+            CellState.EMPTY -> {
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .background(
+                            color = if (isValidDestination) Color(0xFF90CAF9) else Color(0xFF37474F),
+                            shape = CircleShape
+                        )
+                )
+            }
+            CellState.MARBLE -> {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .background(
+                            brush = Brush.radialGradient(
+                                colors = when {
+                                    isHintFrom -> listOf(Color(0xFFFFEB3B), Color(0xFFF57F17))
+                                    isHintTo   -> listOf(Color(0xFF81C784), Color(0xFF1B5E20))
+                                    isSelected -> listOf(Color(0xFF90CAF9), Color(0xFF1565C0))
+                                    else       -> listOf(Color(0xFF42A5F5), Color(0xFF0D47A1))
+                                }
+                            ),
+                            shape = CircleShape
+                        )
+                )
+            }
+        }
+    }
+}
+```
+
+### StatsBar.kt
+```kotlin
+@Composable
+fun StatsBar(moveCount: Int, elapsedSeconds: Long) {
+    val time = String.format("%02d:%02d", elapsedSeconds / 60, elapsedSeconds % 60)
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly
+    ) {
+        StatItem(label = "Moves", value = "$moveCount")
+        StatItem(label = "Time", value = time)
+    }
+}
+```
+
+---
+
+## 9. Dependencies (build.gradle.kts)
+
+```kotlin
+dependencies {
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0")
+    implementation("androidx.activity:activity-compose:1.8.2")
+    implementation(platform("androidx.compose:compose-bom:2024.02.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.navigation:navigation-compose:2.7.7")
+}
+```
+
+---
+
+## 10. Claude Code Workflow
+
+### Step 1 — Setup
+```bash
+# Create Android project via Android Studio, then:
+cd MarbleSolitaire
+claude  # launches interactive session
+```
+
+### Step 2 — Scaffold with Claude Code
+```
+> Create the full project structure from the CLAUDE.md spec.
+  Start with Board.kt, Cell.kt, and Move.kt data models.
+```
+
+### Step 3 — Implement incrementally
+```
+> Implement GameEngine.kt with getValidMoves() and applyMove()
+> Write unit tests for GameEngine using JUnit4
+> Implement HintEngine with BFS up to depth 3
+> Build GameViewModel with StateFlow and undo stack
+> Create the BoardGrid composable using LazyVerticalGrid
+> Add marble animations using animateFloatAsState
+> Wire up GameScreen with the ViewModel
+> Add win/lose detection and ResultScreen navigation
+```
+
+### Step 4 — Polish
+```
+> Add haptic feedback on marble tap
+> Add sound effects using MediaPlayer for move and win
+> Create a Settings screen for theme toggle (light/dark)
+> Add high score persistence using DataStore
+```
+
+---
+
+## 11. Implementation Sequence
+
+| Phase | Task | Est. Time |
+|-------|------|-----------|
+| 1 | Data models + GameEngine | 1–2h |
+| 2 | HintEngine (BFS) | 1h |
+| 3 | ViewModel + StateFlow | 1–2h |
+| 4 | BoardGrid UI + MarbleCell | 2h |
+| 5 | Animations | 1–2h |
+| 6 | Undo / Hint / Reset controls | 1h |
+| 7 | Win/Lose screens | 1h |
+| 8 | Timer + move counter | 30min |
+| 9 | Polish + DataStore persistence | 1–2h |
+
+**Total estimate: ~10–12 hours** (accelerated significantly with Claude Code)
+
+---
+
+## 12. Tips for Claude Code
+
+- Keep `CLAUDE.md` updated — it's Claude Code's memory for your project
+- Use **Plan Mode** (`claude --plan`) before big features to review the approach first
+- Commit after each phase so Claude Code can diff changes cleanly
+- If Claude Code gets confused, reset context: `claude --resume` from last clean commit
+- For complex BFS logic, ask Claude Code to write unit tests first, then implement
+
+---
+
+*Generated for Claude Code CLI · Android · Kotlin + Jetpack Compose · MVVM*
